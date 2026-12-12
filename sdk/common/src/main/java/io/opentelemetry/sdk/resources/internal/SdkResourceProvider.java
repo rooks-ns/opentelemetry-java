@@ -39,6 +39,7 @@ public final class SdkResourceProvider {
   private final List<ResourceDetector> detectors;
   private final Clock clock;
   @Nullable private final Resource staticResource;
+  @Nullable private final Resource staticPrefix;
   private final DetectorSlot[] slots;
   private final AtomicBoolean refreshing = new AtomicBoolean(false);
   @Nullable private volatile Snapshot snapshot;
@@ -47,11 +48,13 @@ public final class SdkResourceProvider {
       List<ResourceDetector> detectors,
       Clock clock,
       @Nullable Resource staticResource,
+      @Nullable Resource staticPrefix,
       DetectorSlot[] slots,
       @Nullable Snapshot snapshot) {
     this.detectors = detectors;
     this.clock = clock;
     this.staticResource = staticResource;
+    this.staticPrefix = staticPrefix;
     this.slots = slots;
     this.snapshot = snapshot;
   }
@@ -59,37 +62,48 @@ public final class SdkResourceProvider {
   static SdkResourceProvider createFromDetectors(List<ResourceDetector> detectors, Clock clock) {
     List<ResourceDetector> detectorSnapshot =
         Collections.unmodifiableList(new ArrayList<>(detectors));
-    boolean hasRefreshable = false;
-    for (ResourceDetector detector : detectorSnapshot) {
-      if (detector.getRefreshIntervalNanos() > 0) {
-        hasRefreshable = true;
+    int firstRefreshableIndex = -1;
+    for (int i = 0; i < detectorSnapshot.size(); i++) {
+      if (detectorSnapshot.get(i).getRefreshIntervalNanos() > 0) {
+        firstRefreshableIndex = i;
         break;
       }
     }
-    if (!hasRefreshable) {
+    if (firstRefreshableIndex < 0) {
       return new SdkResourceProvider(
-          detectorSnapshot, clock, mergeDetectors(detectorSnapshot), EMPTY_SLOTS, null);
+          detectorSnapshot,
+          clock,
+          mergeStaticDetectors(detectorSnapshot, 0, detectorSnapshot.size()),
+          null,
+          EMPTY_SLOTS,
+          null);
     }
 
-    DetectorSlot[] slots = new DetectorSlot[detectorSnapshot.size()];
+    Resource staticPrefix =
+        firstRefreshableIndex > 0
+            ? mergeStaticDetectors(detectorSnapshot, 0, firstRefreshableIndex)
+            : null;
+    int slotCount = detectorSnapshot.size() - firstRefreshableIndex;
+    DetectorSlot[] slots = new DetectorSlot[slotCount];
+    Resource[] initialResources = new Resource[slotCount];
     long minNextRefresh = 0;
     boolean initializedMin = false;
-    for (int i = 0; i < detectorSnapshot.size(); i++) {
-      ResourceDetector detector = detectorSnapshot.get(i);
+    for (int i = 0; i < slotCount; i++) {
+      ResourceDetector detector = detectorSnapshot.get(firstRefreshableIndex + i);
       long intervalNanos = detector.getRefreshIntervalNanos();
-      Resource initial =
-          requireNonNull(
-              detector.getResource(),
-              "ResourceDetector [" + detector.getName() + "] returned null.");
+      Resource initial = detectRequired(detector);
       long nextRefresh = intervalNanos > 0 ? clock.nanoTime() + intervalNanos : 0;
       slots[i] = new DetectorSlot(detector, intervalNanos, initial, nextRefresh);
+      initialResources[i] = initial;
       if (intervalNanos > 0 && (!initializedMin || nextRefresh - minNextRefresh < 0)) {
         minNextRefresh = nextRefresh;
         initializedMin = true;
       }
     }
-    Snapshot initialSnapshot = new Snapshot(mergeSlots(slots), minNextRefresh);
-    return new SdkResourceProvider(detectorSnapshot, clock, null, slots, initialSnapshot);
+    Snapshot initialSnapshot =
+        new Snapshot(mergeResources(staticPrefix, initialResources), minNextRefresh);
+    return new SdkResourceProvider(
+        detectorSnapshot, clock, null, staticPrefix, slots, initialSnapshot);
   }
 
   /** Returns a new {@link SdkResourceProviderBuilder}. */
@@ -103,7 +117,14 @@ public final class SdkResourceProvider {
     return builder().addConstantResource(resource).build();
   }
 
-  /** Returns the merged {@link Resource}. */
+  /**
+   * Returns the merged {@link Resource}.
+   *
+   * <p>Providers with only static detectors return the pre-merged {@link Resource} directly. When
+   * refreshable detectors are configured, concurrent reads remain non-blocking, while the single
+   * caller whose read observes an expired refresh interval executes due detectors synchronously on
+   * its thread.
+   */
   public Resource getResource() {
     if (staticResource != null) {
       return staticResource;
@@ -117,30 +138,45 @@ public final class SdkResourceProvider {
     }
     try {
       Snapshot latest = requireNonNull(this.snapshot);
-      if (clock.nanoTime() - latest.nextRefreshNanos < 0) {
+      long now = clock.nanoTime();
+      if (now - latest.nextRefreshNanos < 0) {
         return latest.resource;
       }
+      Resource[] updatedResources = new Resource[slots.length];
+      long[] updatedNextRefresh = new long[slots.length];
       boolean changed = false;
       long minNextRefresh = 0;
       boolean initializedMin = false;
-      for (DetectorSlot slot : slots) {
+      for (int i = 0; i < slots.length; i++) {
+        DetectorSlot slot = slots[i];
+        updatedResources[i] = slot.cachedResource;
+        updatedNextRefresh[i] = slot.nextRefreshNanos;
         if (slot.refreshIntervalNanos <= 0) {
           continue;
         }
-        if (clock.nanoTime() - slot.nextRefreshNanos >= 0) {
+        if (now - slot.nextRefreshNanos >= 0) {
           Resource refreshed = safeDetect(slot);
           if (refreshed != null && !refreshed.equals(slot.cachedResource)) {
-            slot.cachedResource = refreshed;
+            updatedResources[i] = refreshed;
             changed = true;
           }
-          slot.nextRefreshNanos = clock.nanoTime() + slot.refreshIntervalNanos;
+          now = clock.nanoTime();
+          updatedNextRefresh[i] = now + slot.refreshIntervalNanos;
         }
-        if (!initializedMin || slot.nextRefreshNanos - minNextRefresh < 0) {
-          minNextRefresh = slot.nextRefreshNanos;
+        if (!initializedMin || updatedNextRefresh[i] - minNextRefresh < 0) {
+          minNextRefresh = updatedNextRefresh[i];
           initializedMin = true;
         }
       }
-      Resource nextResource = changed ? mergeSlots(slots) : latest.resource;
+      Resource nextResource =
+          changed ? mergeResources(staticPrefix, updatedResources) : latest.resource;
+      if (changed && nextResource.equals(latest.resource)) {
+        nextResource = latest.resource;
+      }
+      for (int i = 0; i < slots.length; i++) {
+        slots[i].cachedResource = updatedResources[i];
+        slots[i].nextRefreshNanos = updatedNextRefresh[i];
+      }
       this.snapshot = new Snapshot(nextResource, minNextRefresh);
       return nextResource;
     } finally {
@@ -152,36 +188,49 @@ public final class SdkResourceProvider {
   private static Resource safeDetect(DetectorSlot slot) {
     try {
       Resource result = slot.detector.getResource();
-      if (result == null) {
+      if (result == null && throttlingLogger.isLoggable(Level.WARNING)) {
         throttlingLogger.log(
             Level.WARNING, "ResourceDetector [" + slot.detector.getName() + "] returned null.");
       }
       return result;
     } catch (RuntimeException e) {
-      throttlingLogger.log(
-          Level.WARNING,
-          "ResourceDetector [" + slot.detector.getName() + "] threw an exception.",
-          e);
+      if (throttlingLogger.isLoggable(Level.WARNING)) {
+        throttlingLogger.log(
+            Level.WARNING,
+            "ResourceDetector [" + slot.detector.getName() + "] threw an exception.",
+            e);
+      }
       return null;
     }
   }
 
-  private static Resource mergeDetectors(List<ResourceDetector> detectors) {
-    Resource resource = Resource.empty();
-    for (ResourceDetector detector : detectors) {
-      Resource detected =
-          requireNonNull(
-              detector.getResource(),
-              "ResourceDetector [" + detector.getName() + "] returned null.");
-      resource = resource.merge(detected);
+  private static Resource mergeStaticDetectors(
+      List<ResourceDetector> detectors, int fromIndex, int toIndex) {
+    if (fromIndex >= toIndex) {
+      return Resource.empty();
+    }
+    Resource resource = detectRequired(detectors.get(fromIndex));
+    for (int i = fromIndex + 1; i < toIndex; i++) {
+      resource = resource.merge(detectRequired(detectors.get(i)));
     }
     return resource;
   }
 
-  private static Resource mergeSlots(DetectorSlot[] slots) {
-    Resource resource = Resource.empty();
-    for (DetectorSlot slot : slots) {
-      resource = resource.merge(slot.cachedResource);
+  private static Resource detectRequired(ResourceDetector detector) {
+    Resource detected = detector.getResource();
+    if (detected == null) {
+      throw new NullPointerException(
+          "ResourceDetector [" + detector.getName() + "] returned null.");
+    }
+    return detected;
+  }
+
+  private static Resource mergeResources(
+      @Nullable Resource staticPrefix, Resource[] slotResources) {
+    Resource resource = staticPrefix != null ? staticPrefix : slotResources[0];
+    int startIndex = staticPrefix != null ? 0 : 1;
+    for (int i = startIndex; i < slotResources.length; i++) {
+      resource = resource.merge(slotResources[i]);
     }
     return resource;
   }

@@ -392,19 +392,34 @@ class SdkResourceProviderTest {
     TestClock clock = TestClock.create();
     Entity hostBase =
         Entity.builder("host", Attributes.of(AttributeKey.stringKey("host.id"), "H1"))
-            .setDescription(Attributes.of(AttributeKey.stringKey("host.state"), "init"))
+            .setDescription(
+                Attributes.of(
+                    AttributeKey.stringKey("host.state"),
+                    "init",
+                    AttributeKey.stringKey("host.base"),
+                    "keep"))
             .build();
-    Entity hostUpdated =
+    Entity hostInitial =
         Entity.builder("host", Attributes.of(AttributeKey.stringKey("host.id"), "H1"))
-            .setDescription(Attributes.of(AttributeKey.stringKey("host.state"), "warm"))
+            .setDescription(
+                Attributes.of(
+                    AttributeKey.stringKey("host.state"),
+                    "warm",
+                    AttributeKey.stringKey("host.ephemeral"),
+                    "tmp"))
             .build();
-    Entity hostReplaced =
-        Entity.builder("host", Attributes.of(AttributeKey.stringKey("host.id"), "H2"))
-            .setDescription(Attributes.of(AttributeKey.stringKey("host.tier"), "canary"))
+    Entity hostRefreshed =
+        Entity.builder("host", Attributes.of(AttributeKey.stringKey("host.id"), "H1"))
+            .setDescription(
+                Attributes.of(
+                    AttributeKey.stringKey("host.state"),
+                    "ready",
+                    AttributeKey.stringKey("host.tier"),
+                    "canary"))
             .build();
     AtomicReference<Resource> dynamic =
         new AtomicReference<>(
-            EntityUtil.createResource(Collections.singletonList(hostUpdated)).toBuilder()
+            EntityUtil.createResource(Collections.singletonList(hostInitial)).toBuilder()
                 .put("override.key", "from-detector")
                 .build());
 
@@ -421,20 +436,127 @@ class SdkResourceProviderTest {
 
     Resource first = provider.getResource();
     assertThat(first.getAttribute(AttributeKey.stringKey("host.id"))).isEqualTo("H1");
+    assertThat(first.getAttribute(AttributeKey.stringKey("host.base"))).isEqualTo("keep");
     assertThat(first.getAttribute(AttributeKey.stringKey("host.state"))).isEqualTo("warm");
+    assertThat(first.getAttribute(AttributeKey.stringKey("host.ephemeral"))).isEqualTo("tmp");
     assertThat(first.getAttribute(AttributeKey.stringKey("override.key"))).isEqualTo("from-cfg");
 
     dynamic.set(
-        EntityUtil.createResource(Collections.singletonList(hostReplaced)).toBuilder()
+        EntityUtil.createResource(Collections.singletonList(hostRefreshed)).toBuilder()
             .put("override.key", "from-detector-2")
             .build());
     clock.advance(Duration.ofSeconds(10));
 
     Resource second = provider.getResource();
-    assertThat(second.getAttribute(AttributeKey.stringKey("host.id"))).isEqualTo("H2");
-    assertThat(second.getAttribute(AttributeKey.stringKey("host.state"))).isNull();
+    assertThat(second.getAttribute(AttributeKey.stringKey("host.id"))).isEqualTo("H1");
+    assertThat(second.getAttribute(AttributeKey.stringKey("host.base"))).isEqualTo("keep");
+    assertThat(second.getAttribute(AttributeKey.stringKey("host.state"))).isEqualTo("ready");
+    assertThat(second.getAttribute(AttributeKey.stringKey("host.ephemeral"))).isNull();
     assertThat(second.getAttribute(AttributeKey.stringKey("host.tier"))).isEqualTo("canary");
     assertThat(second.getAttribute(AttributeKey.stringKey("override.key"))).isEqualTo("from-cfg");
+  }
+
+  @Test
+  void getResource_leadingStaticPrefix_mergedOnceAndPreservedOnRefresh() {
+    TestClock clock = TestClock.create();
+    CountingDetector staticFirst =
+        new CountingDetector(
+            Resource.create(Attributes.of(AttributeKey.stringKey("shared"), "from-first")));
+    CountingDetector staticSecond =
+        new CountingDetector(
+            Resource.create(Attributes.of(AttributeKey.stringKey("shared"), "from-second")));
+    AtomicReference<String> dynamicVal = new AtomicReference<>("v1");
+
+    SdkResourceProvider provider =
+        SdkResourceProvider.createFromDetectors(
+            Arrays.asList(
+                staticFirst,
+                staticSecond,
+                new SupplierResourceDetector(
+                    "dynamic",
+                    () ->
+                        Resource.create(
+                            Attributes.of(AttributeKey.stringKey("dyn"), dynamicVal.get())),
+                    Duration.ofSeconds(10).toNanos()),
+                new ConstantResourceDetector(
+                    "trailing",
+                    Resource.create(Attributes.of(AttributeKey.stringKey("shared"), "from-tail")))),
+            clock);
+
+    assertThat(staticFirst.invocations.get()).isEqualTo(1);
+    assertThat(staticSecond.invocations.get()).isEqualTo(1);
+    assertThat(provider.getResource().getAttribute(AttributeKey.stringKey("shared")))
+        .isEqualTo("from-tail");
+    assertThat(provider.getResource().getAttribute(AttributeKey.stringKey("dyn"))).isEqualTo("v1");
+
+    dynamicVal.set("v2");
+    clock.advance(Duration.ofSeconds(10));
+    Resource refreshed = provider.getResource();
+    assertThat(refreshed.getAttribute(AttributeKey.stringKey("shared"))).isEqualTo("from-tail");
+    assertThat(refreshed.getAttribute(AttributeKey.stringKey("dyn"))).isEqualTo("v2");
+    assertThat(staticFirst.invocations.get()).isEqualTo(1);
+    assertThat(staticSecond.invocations.get()).isEqualTo(1);
+  }
+
+  @Test
+  void getResource_downstreamStaticOverrideMasking_preservesInstance() {
+    TestClock clock = TestClock.create();
+    AtomicReference<String> overriddenVal = new AtomicReference<>("dynamic-1");
+
+    SdkResourceProvider provider =
+        SdkResourceProvider.builder()
+            .setClock(clock)
+            .addDetector(
+                () ->
+                    Resource.create(
+                        Attributes.of(AttributeKey.stringKey("k"), overriddenVal.get())),
+                Duration.ofSeconds(10),
+                "dynamic")
+            .addConstantResource(
+                Resource.create(Attributes.of(AttributeKey.stringKey("k"), "constant")), "override")
+            .build();
+
+    Resource initial = provider.getResource();
+    overriddenVal.set("dynamic-2");
+    clock.advance(Duration.ofSeconds(10));
+    Resource afterRefresh = provider.getResource();
+
+    assertThat(afterRefresh).isSameAs(initial);
+  }
+
+  @Test
+  void getResource_detectorError_preservesSlotsAndRecovers() {
+    TestClock clock = TestClock.create();
+    AtomicReference<String> firstVal = new AtomicReference<>("v1");
+    AtomicReference<Supplier<Resource>> secondSupplier = new AtomicReference<>(() -> RESOURCE_B);
+
+    SdkResourceProvider provider =
+        SdkResourceProvider.builder()
+            .setClock(clock)
+            .addDetector(
+                () -> Resource.create(Attributes.of(AttributeKey.stringKey("a"), firstVal.get())),
+                Duration.ofSeconds(10),
+                "first")
+            .addDetector(() -> secondSupplier.get().get(), Duration.ofSeconds(10), "second")
+            .build();
+
+    Resource initial = provider.getResource();
+    assertThat(initial.getAttribute(AttributeKey.stringKey("a"))).isEqualTo("v1");
+
+    firstVal.set("v2");
+    secondSupplier.set(() -> {
+      throw new AssertionError("boom");
+    });
+    clock.advance(Duration.ofSeconds(10));
+
+    assertThatThrownBy(provider::getResource).isInstanceOf(AssertionError.class);
+
+    // Recovering on the next read must still apply firstVal="v2" cleanly instead of leaving
+    // slots[0] committed ahead of snapshot.resource.
+    secondSupplier.set(() -> RESOURCE_B);
+    Resource recovered = provider.getResource();
+    assertThat(recovered.getAttribute(AttributeKey.stringKey("a"))).isEqualTo("v2");
+    assertThat(recovered.getAttribute(AttributeKey.stringKey("b"))).isEqualTo("2");
   }
 
   @ParameterizedTest

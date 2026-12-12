@@ -57,6 +57,11 @@ public final class SdkResourceProviderBuilder {
   /**
    * Adds a refreshable {@link Resource} detector with no name.
    *
+   * <p>The supplier is invoked once during {@link #build()} and re-invoked synchronously on the
+   * triggering {@link SdkResourceProvider#getResource()} caller thread when {@code refreshInterval}
+   * elapses. Suppliers should return promptly from local state rather than performing blocking I/O
+   * directly inside {@link Supplier#get()}.
+   *
    * @param resourceSupplier supplier invoked to obtain the detector's {@link Resource}
    * @param refreshInterval minimum positive duration between refreshes
    * @return this builder
@@ -69,6 +74,11 @@ public final class SdkResourceProviderBuilder {
   /**
    * Adds a refreshable {@link Resource} detector. Resources are merged in the order detectors are
    * added, with later-added attributes winning on conflict (per {@link Resource#merge}).
+   *
+   * <p>The supplier is invoked once during {@link #build()} and re-invoked synchronously on the
+   * triggering {@link SdkResourceProvider#getResource()} caller thread when {@code refreshInterval}
+   * elapses. Suppliers should return promptly from local state rather than performing blocking I/O
+   * directly inside {@link Supplier#get()}.
    *
    * @param resourceSupplier supplier invoked to obtain the detector's {@link Resource}
    * @param refreshInterval minimum positive duration between refreshes
